@@ -195,12 +195,11 @@ esp_err_t bt_spp_send_sample_json(const imu_sample_t *sample)
     int len = snprintf(
         line,
         sizeof(line),
-        "{\"node\":%u,\"seq\":%lu,\"ts\":%lu,\"acc\":[%.3f,%.3f,%.3f],\"gyro\":[%.2f,%.2f,%.2f]}\r\n",
+         "{\"node\":%u,\"seq\":%lu,\"ts\":%lu,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f}\r\n",
         (unsigned)sample->node_id,
         (unsigned long)sample->seq,
         (unsigned long)sample->timestamp_ms,
-        sample->ax, sample->ay, sample->az,
-        sample->gx, sample->gy, sample->gz
+        sample->roll, sample->pitch, sample->yaw
     );
     if (len <= 0 || len >= (int)sizeof(line)) {
         return ESP_ERR_INVALID_SIZE;
