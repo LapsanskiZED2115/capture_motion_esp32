@@ -165,12 +165,8 @@ esp_err_t mpu6050_imu_read(imu_sample_t *out)
     return ESP_OK;
 }
 
-/* W mpu6050_imu_init(): usuń wywołanie mpu6050_imu_calibrate_gyroscope() na końcu,
- * zostawiając inicjalizację I2C, dodanie urządzenia i wybudzenie (0x6B -> 0x00). */
-
 void mpu6050_imu_set_gyro_bias_dps(float bx_dps, float by_dps, float bz_dps)
 {
-    /* Zakładając GYROSCOPE_LSB_PER_DEGREE_PER_SECOND = 131.0f */
     s_gyroscope_x_bias_raw = bx_dps * GYROSCOPE_LSB_PER_DEGREE_PER_SECOND;
     s_gyroscope_y_bias_raw = by_dps * GYROSCOPE_LSB_PER_DEGREE_PER_SECOND;
     s_gyroscope_z_bias_raw = bz_dps * GYROSCOPE_LSB_PER_DEGREE_PER_SECOND;

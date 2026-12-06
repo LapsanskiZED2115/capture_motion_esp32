@@ -58,30 +58,36 @@ static esp_err_t init_bluetooth(void)
 
 static esp_err_t start_tasks(QueueHandle_t tx_queue)
 {
-    const imu_task_config_t imu_cfg = {
-        .tx_queue = tx_queue,
-        .is_connected_cb = sensor_bt_is_connected,
-        .node_id = LOCAL_NODE_ID,
-        .period_ms = IMU_PERIOD_MS,
-        .send_every_n_samples = SEND_EVERY_N_SAMPLES,
-        .default_dt = DEFAULT_DT,
-        .priority = IMU_TASK_PRIORITY,
-        .stack_size = IMU_TASK_STACK_SIZE,
-    };
-    esp_err_t err = imu_task_start(&imu_cfg);
-    if (err != ESP_OK) {
-        return err;
-    }
+  esp_err_t err;
+  const imu_task_config_t imu_cfg = {
+      .tx_queue = tx_queue,
+      .is_connected_cb = sensor_bt_is_connected,
+      .node_id = LOCAL_NODE_ID,
+      .period_ms = IMU_PERIOD_MS,
+      .send_every_n_samples = SEND_EVERY_N_SAMPLES,
+      .default_dt = DEFAULT_DT,
+      .priority = IMU_TASK_PRIORITY,
+      .stack_size = IMU_TASK_STACK_SIZE,
+  };
+  err = imu_task_start(&imu_cfg);
+  if (err != ESP_OK) {
+      return err;
+  }
 
-    const spp_task_config_t spp_cfg = {
-        .tx_queue = tx_queue,
-        .scan_interval_ms = SPP_SCAN_INTERVAL_MS,
-        .scan_duration_1280ms = SPP_SCAN_DURATION_1280MS,
-        .rx_poll_ms = SPP_RX_POLL_MS,
-        .priority = SPP_TASK_PRIORITY,
-        .stack_size = SPP_TASK_STACK_SIZE,
-    };
-    return spp_task_start(&spp_cfg);
+  const spp_task_config_t spp_cfg = {
+      .tx_queue = tx_queue,
+      .scan_interval_ms = SPP_SCAN_INTERVAL_MS,
+      .scan_duration_1280ms = SPP_SCAN_DURATION_1280MS,
+      .rx_poll_ms = SPP_RX_POLL_MS,
+      .priority = SPP_TASK_PRIORITY,
+      .stack_size = SPP_TASK_STACK_SIZE,
+  };
+  err = spp_task_start(&spp_cfg);
+  if (err != ESP_OK) {
+    return err;
+  }
+
+  return err;
 }
 
 void app_main(void)
