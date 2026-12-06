@@ -3,10 +3,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-
-
 typedef struct {
-    uint8_t node_id;      
+    uint8_t node_id;
     uint32_t seq;
     uint32_t timestamp_ms;
     float ax;             // [g]

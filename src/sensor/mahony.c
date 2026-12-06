@@ -4,13 +4,22 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mpu6050_imu.h"
+#include "esp_log.h"
 
-#define NUMBER_OF_CALIBRATION_SAMPLES 200
+static const char *TAG = "MAHONY";
 
-#define DEG_TO_RAD 0.017453292519943295f
-#define RAD_TO_DEG 57.29577951308232f
-#define MAHONY_KP  2.5f
-#define MAHONY_KI  0.05f
+#define NUMBER_OF_CALIBRATION_SAMPLES  200
+#define STILL_WINDOW_SAMPLES           40     // np. 0.4 s bezruchu przy 100 Hz
+#define MAX_CAL_ATTEMPTS               1500   // limit próbek przed błędem
+
+#define ACC_NORM_MIN                   0.92f
+#define ACC_NORM_MAX                   1.08f
+#define GYRO_STILL_MAX_DPS             4.0f
+
+#define DEG_TO_RAD                     0.017453292519943295f
+#define RAD_TO_DEG                     57.29577951308232f
+#define MAHONY_KP                      2.5f
+#define MAHONY_KI                      0.05f
 
 typedef struct { float w, x, y, z; } quaternion_t;
 typedef struct { float x, y, z; } vec3_t;
@@ -18,12 +27,20 @@ typedef struct { float x, y, z; } vec3_t;
 typedef struct {
     uint8_t id;
     vec3_t gyro_bias_dps;
-    vec3_t prev_gyro_rad;    // poprzednia predkosc katowa
-    vec3_t integral_fb;      // calka bledu Mahony'ego
+    vec3_t prev_gyro_rad;
+    vec3_t integral_fb;
 
-    quaternion_t q;          // surowa orientacja czujnika
-    quaternion_t q_cal_inv;  // odwrotnosc orientacji z momentu kalibracji
-    quaternion_t q_segment;  // przetworzona orientacja po wyzerowaniu montazu
+    quaternion_t q;
+    quaternion_t q_cal_inv;
+    quaternion_t q_segment;
+
+    mahony_cal_state_t cal_state;
+    bool cal_require_stationary;
+    int still_count;
+    int collected_count;
+    int total_attempts;
+    vec3_t a_sum;
+    vec3_t g_sum;
 } imu_state_t;
 
 static imu_state_t s_imu;
@@ -180,6 +197,96 @@ static void imu_update(imu_state_t* imu, vec3_t accel_g, vec3_t gyro_dps, float 
 }
 
 // API
+
+bool mahony_is_stationary(float ax, float ay, float az, float gx, float gy, float gz)
+{
+    float acc_norm = sqrtf(ax * ax + ay * ay + az * az);
+    float gyro_norm = sqrtf(gx * gx + gy * gy + gz * gz);
+
+    bool acc_ok = (acc_norm >= ACC_NORM_MIN) && (acc_norm <= ACC_NORM_MAX);
+    bool gyro_ok = (gyro_norm <= GYRO_STILL_MAX_DPS);
+    return acc_ok && gyro_ok;
+}
+
+void mahony_request_calibration(uint8_t node_id, bool require_stationary)
+{
+    s_imu.id = node_id;
+    s_imu.cal_require_stationary = require_stationary;
+    s_imu.still_count = 0;
+    s_imu.collected_count = 0;
+    s_imu.total_attempts = 0;
+    s_imu.a_sum = (vec3_t){ 0.0f, 0.0f, 0.0f };
+    s_imu.g_sum = (vec3_t){ 0.0f, 0.0f, 0.0f };
+
+    s_imu.cal_state = require_stationary ? MAHONY_CAL_WAIT_STILL : MAHONY_CAL_COLLECTING;
+    ESP_LOGI(TAG, "Żądanie kalibracji (node=%u, wait_still=%d)",
+             (unsigned)node_id, (int)require_stationary);
+}
+
+mahony_cal_state_t mahony_step_calibration(uint8_t node_id, float ax, float ay, float az,
+                                           float gx, float gy, float gz)
+{
+    if (s_imu.cal_state != MAHONY_CAL_WAIT_STILL && s_imu.cal_state != MAHONY_CAL_COLLECTING) {
+        return s_imu.cal_state;
+    }
+
+    s_imu.total_attempts++;
+    if (s_imu.total_attempts > MAX_CAL_ATTEMPTS) {
+        s_imu.cal_state = MAHONY_CAL_FAILED;
+        ESP_LOGW(TAG, "Kalibracja nieudana - przekroczono limit prób");
+        return s_imu.cal_state;
+    }
+
+    bool still = mahony_is_stationary(ax, ay, az, gx, gy, gz);
+
+    if (s_imu.cal_state == MAHONY_CAL_WAIT_STILL) {
+        if (still) {
+            s_imu.still_count++;
+            if (s_imu.still_count >= STILL_WINDOW_SAMPLES) {
+                s_imu.collected_count = 0;
+                s_imu.a_sum = (vec3_t){ 0.0f, 0.0f, 0.0f };
+                s_imu.g_sum = (vec3_t){ 0.0f, 0.0f, 0.0f };
+                s_imu.cal_state = MAHONY_CAL_COLLECTING;
+                ESP_LOGI(TAG, "Wykryto bezruch - zbieram próbki kalibracji...");
+            }
+        } else {
+            s_imu.still_count = 0;
+        }
+        return s_imu.cal_state;
+    }
+
+    /* MAHONY_CAL_COLLECTING */
+    if (s_imu.cal_require_stationary && !still) {
+        ESP_LOGW(TAG, "Wykryto ruch w trakcie kalibracji - wracam do oczekiwania na bezruch");
+        s_imu.still_count = 0;
+        s_imu.collected_count = 0;
+        s_imu.cal_state = MAHONY_CAL_WAIT_STILL;
+        return s_imu.cal_state;
+    }
+
+    s_imu.a_sum.x += ax;
+    s_imu.a_sum.y += ay;
+    s_imu.a_sum.z += az;
+    s_imu.g_sum.x += gx;
+    s_imu.g_sum.y += gy;
+    s_imu.g_sum.z += gz;
+    s_imu.collected_count++;
+
+    if (s_imu.collected_count >= NUMBER_OF_CALIBRATION_SAMPLES) {
+        imu_calibrate_from_sums(&s_imu, node_id, s_imu.a_sum, s_imu.g_sum, s_imu.collected_count);
+        s_imu.cal_state = MAHONY_CAL_DONE;
+        ESP_LOGI(TAG, "Kalibracja OK (n=%d, bias=[%.2f, %.2f, %.2f])",
+                 s_imu.collected_count,
+                 s_imu.gyro_bias_dps.x, s_imu.gyro_bias_dps.y, s_imu.gyro_bias_dps.z);
+    }
+
+    return s_imu.cal_state;
+}
+
+mahony_cal_state_t mahony_get_cal_state(void)
+{
+    return s_imu.cal_state;
+}
 
 void mahony_init(void)
 {
