@@ -29,6 +29,8 @@ static char s_service_name[32] = "SPP_IMU_LINK";
 static char s_target_remote_name[32] = {0};
 static bool s_auto_accept_ssp = true;
 
+static volatile bool s_scanning = false;
+static volatile bool s_connecting = false;
 static bool s_sdp_target_valid = false;
 static uint8_t s_sdp_target_bda[ESP_BD_ADDR_LEN] = {0};
 
@@ -139,11 +141,6 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     case ESP_BT_GAP_AUTH_CMPL_EVT: {
         bool ok = (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS);
         const char *dev_name = (const char *)param->auth_cmpl.device_name;
-        if (ok) {
-            ESP_LOGI(TAG, "Parowanie/uwierzytelnianie OK: %s", dev_name);
-        } else {
-            ESP_LOGW(TAG, "Parowanie/uwierzytelnianie błąd: %d", param->auth_cmpl.stat);
-        }
         if (s_on_auth != NULL) {
             s_on_auth(param->auth_cmpl.bda, dev_name, ok);
         }
@@ -151,21 +148,17 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 
     case ESP_BT_GAP_CFM_REQ_EVT:
-        ESP_LOGI(TAG, "SSP Numeric Comparison: %lu (auto_accept=%d)",
-                 (unsigned long)param->cfm_req.num_val, (int)s_auto_accept_ssp);
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, s_auto_accept_ssp);
         break;
 
-    case ESP_BT_GAP_KEY_NOTIF_EVT:
-        ESP_LOGI(TAG, "SSP Passkey: %lu", (unsigned long)param->key_notif.passkey);
-        break;
-
     case ESP_BT_GAP_DISC_RES_EVT: {
-        if (s_role == SPP_CORE_ROLE_CLIENT && s_target_remote_name[0] != '\0') {
+        if (s_role == SPP_CORE_ROLE_CLIENT && !s_connecting && s_target_remote_name[0] != '\0') {
             char remote_name[32];
             extract_remote_name_from_disc_res(param, remote_name, sizeof(remote_name));
             if (strcmp(remote_name, s_target_remote_name) == 0) {
                 ESP_LOGI(TAG, "Znaleziono centralę '%s', zatrzymuję skan i łączę SDP...", remote_name);
+                s_connecting = true;
+                s_scanning = false;
                 esp_bt_gap_cancel_discovery();
                 spp_core_connect_bda(param->disc_res.bda);
             }
@@ -174,7 +167,9 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 
     case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
-        ESP_LOGD(TAG, "Stan skanowania GAP: %d", param->disc_st_chg.state);
+        if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
+            s_scanning = false;
+        }
         break;
 
     default:
@@ -190,7 +185,7 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
             esp_bt_gap_set_device_name(s_device_name);
             if (s_role == SPP_CORE_ROLE_SERVER) {
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-                esp_spp_start_srv(ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_SLAVE, 0, s_service_name);
+                esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, 0, s_service_name);
             } else {
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
                 ESP_LOGI(TAG, "Klient SPP gotowy (%s)", s_device_name);
@@ -223,19 +218,22 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
     case ESP_SPP_DISCOVERY_COMP_EVT:
         if (param->disc_comp.status == ESP_SPP_SUCCESS && param->disc_comp.scn_num > 0) {
             if (!s_sdp_target_valid) {
-                ESP_LOGW(TAG, "SDP OK, ale brak zapisanego adresu docelowego BDA");
+                s_connecting = false;
                 break;
             }
             ESP_LOGI(TAG, "SDP OK (scn=%d), łączę z usługą SPP...", param->disc_comp.scn[0]);
-            esp_spp_connect(ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_MASTER,
+            esp_spp_connect(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_MASTER,
                             param->disc_comp.scn[0], s_sdp_target_bda);
         } else {
+            s_connecting = false;
             ESP_LOGW(TAG, "SDP nie znalazło usługi '%s' (status=%d)",
                      s_service_name, param->disc_comp.status);
         }
         break;
 
     case ESP_SPP_OPEN_EVT: {
+        s_connecting = false;
+        s_scanning = false;
         spp_link_slot_t *slot = alloc_link(param->open.handle, param->open.rem_bda, false);
         uint8_t bda_copy[ESP_BD_ADDR_LEN] = {0};
         if (slot != NULL) {
@@ -248,6 +246,8 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
     }
 
     case ESP_SPP_CLOSE_EVT: {
+        s_connecting = false;
+        s_scanning = false;
         uint8_t bda_copy[ESP_BD_ADDR_LEN] = {0};
         bool was_srv = false;
         release_link(param->close.handle, bda_copy, &was_srv);
@@ -301,6 +301,8 @@ esp_err_t spp_core_init(const spp_core_config_t *cfg)
     s_on_conn = cfg->on_conn;
     s_on_auth = cfg->on_auth;
     s_sdp_target_valid = false;
+    s_scanning = false;
+    s_connecting = false;
 
     if (cfg->device_name != NULL) {
         snprintf(s_device_name, sizeof(s_device_name), "%s", cfg->device_name);
@@ -335,11 +337,6 @@ esp_err_t spp_core_init(const spp_core_config_t *cfg)
     };
     ESP_RETURN_ON_ERROR(esp_spp_enhanced_init(&spp_cfg), TAG, "spp_enhanced_init failed");
 
-    esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
-    esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;
-    ESP_RETURN_ON_ERROR(esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t)),
-                        TAG, "set_security_param failed");
-
     return ESP_OK;
 }
 
@@ -352,10 +349,18 @@ esp_err_t spp_core_set_discoverable(bool connectable, bool general_discoverable)
 
 esp_err_t spp_core_start_discovery(uint32_t duration_1280ms)
 {
-    if (duration_1280ms == 0) {
-        duration_1280ms = 8; // ok. 10.24 s
+    if (s_scanning || s_connecting) {
+        return ESP_OK;
     }
-    return esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, (uint8_t)duration_1280ms, 0);
+    if (duration_1280ms == 0) {
+        duration_1280ms = 6;
+    }
+    s_scanning = true;
+    esp_err_t err = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, (uint8_t)duration_1280ms, 0);
+    if (err != ESP_OK) {
+        s_scanning = false;
+    }
+    return err;
 }
 
 esp_err_t spp_core_connect_bda(const uint8_t *bda)

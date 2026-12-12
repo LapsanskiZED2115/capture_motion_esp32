@@ -3,23 +3,27 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "driver/uart.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "imu_types.h"
 #include "link_rx.h"
 #include "spp_core.h"
 #include "tasks/tx_task.h"
+#include "mocap_protocol.h"
 
 #define CENTRAL_UART_PORT        UART_NUM_0
 #define CENTRAL_UART_BAUD        115200
 #define CENTRAL_UART_RX_BUF_SIZE 4096
 
 #define CENTRAL_SPP_SERVICE_NAME "SPP_IMU_LINK"
-#define CENTRAL_SYNC_TOL_MS      4LL
+#define CENTRAL_SYNC_TOL_MS      15LL   // 15 ms tolerancji (dla 50 Hz okres wynosi 20 ms)
 #define CENTRAL_POLL_PERIOD_MS   20U
-#define CENTRAL_REQUIRE_ALL      true
+#define CENTRAL_REQUIRE_ALL      true   // Zmień tymczasowo na false przy teście z 1 czujnikiem
 #define CENTRAL_TX_PRIORITY      6U
 #define CENTRAL_TX_STACK_SIZE    4096U
 
@@ -27,25 +31,68 @@
 #define BT_DEVICE_NAME "ESP32_CENTRAL_SPP"
 #endif
 
-#define WIRE_SYNC_0 0xAAU
-#define WIRE_SYNC_1 0x55U
-
-typedef struct __attribute__((packed)) {
-    uint8_t sync0;
-    uint8_t sync1;
-    imu_sample_t sample;
-    uint8_t checksum;
-} wire_sample_packet_t;
-
 static const char *TAG = "CENTRAL_MAIN";
 
-static uint8_t compute_packet_xor(const uint8_t *data, size_t len)
+typedef struct {
+    bool in_use;
+    uint32_t handle;
+    uint8_t stream_buf[sizeof(mocap_wire_packet_t) * 4U];
+    size_t stream_len;
+
+    // Synchronizacja czasu
+    int64_t clock_offset_ms; // central_ms = sensor_ms + clock_offset_ms
+    int64_t best_rtt_ms;
+    bool synced;
+    uint8_t sync_burst_left;
+} central_link_ctx_t;
+
+static central_link_ctx_t s_ctx[CENTRAL_SENSOR_COUNT];
+
+static central_link_ctx_t *get_or_alloc_ctx(uint32_t handle, bool create)
 {
-    uint8_t acc = 0U;
-    for (size_t i = 0; i < len; ++i) {
-        acc ^= data[i];
+    central_link_ctx_t *free_ctx = NULL;
+    for (size_t i = 0; i < CENTRAL_SENSOR_COUNT; ++i) {
+        if (s_ctx[i].in_use && s_ctx[i].handle == handle) {
+            return &s_ctx[i];
+        }
+        if (!s_ctx[i].in_use && free_ctx == NULL) {
+            free_ctx = &s_ctx[i];
+        }
     }
-    return acc;
+    if (create && free_ctx != NULL) {
+        memset(free_ctx, 0, sizeof(*free_ctx));
+        free_ctx->in_use = true;
+        free_ctx->handle = handle;
+        free_ctx->best_rtt_ms = INT64_MAX;
+        free_ctx->sync_burst_left = 5;
+        return free_ctx;
+    }
+    return NULL;
+}
+
+static void send_sync_req(uint32_t handle)
+{
+    mocap_sync_payload_t req = {
+        .t1_central_ms = esp_timer_get_time() / 1000LL,
+        .t2_sensor_ms = 0,
+    };
+    mocap_wire_packet_t pkt;
+    mocap_build_packet(&pkt, MOCAP_PKT_SYNC_REQ, &req, sizeof(req));
+    spp_core_write(handle, (const uint8_t *)&pkt, sizeof(pkt));
+}
+
+static void broadcast_calibration_cmd(void)
+{
+    uint8_t cmd = 'C';
+    mocap_wire_packet_t pkt;
+    mocap_build_packet(&pkt, MOCAP_PKT_CMD, &cmd, sizeof(cmd));
+
+    for (size_t i = 0; i < CENTRAL_SENSOR_COUNT; ++i) {
+        if (s_ctx[i].in_use) {
+            spp_core_write(s_ctx[i].handle, (const uint8_t *)&pkt, sizeof(pkt));
+        }
+    }
+    ESP_LOGI(TAG, "Rozesłano komendę kalibracji 'C' do podłączonych czujników");
 }
 
 static void handle_spp_connection(uint32_t handle, const uint8_t *bda,
@@ -56,47 +103,121 @@ static void handle_spp_connection(uint32_t handle, const uint8_t *bda,
              (unsigned long)handle,
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5],
              connected ? "connected" : "disconnected");
+
+    if (connected) {
+        get_or_alloc_ctx(handle, true);
+    } else {
+        central_link_ctx_t *ctx = get_or_alloc_ctx(handle, false);
+        if (ctx != NULL) {
+            ctx->in_use = false;
+        }
+    }
+}
+
+static void handle_packet(central_link_ctx_t *ctx, const mocap_wire_packet_t *pkt)
+{
+    if (pkt->type == MOCAP_PKT_SYNC_RESP && pkt->payload_len == sizeof(mocap_sync_payload_t)) {
+        int64_t t3_ms = esp_timer_get_time() / 1000LL;
+        mocap_sync_payload_t resp;
+        memcpy(&resp, pkt->payload, sizeof(resp));
+
+        int64_t rtt = t3_ms - resp.t1_central_ms;
+        if (rtt >= 0 && rtt < 200) {
+            int64_t offset = ((resp.t1_central_ms + t3_ms) / 2) - resp.t2_sensor_ms;
+            if (!ctx->synced || rtt <= ctx->best_rtt_ms + 2) {
+                if (rtt < ctx->best_rtt_ms) {
+                    ctx->best_rtt_ms = rtt;
+                }
+                ctx->clock_offset_ms = offset;
+                ctx->synced = true;
+            }
+            ESP_LOGI(TAG, "Sync handle=%lu: RTT=%lld ms, offset=%lld ms",
+                     (unsigned long)ctx->handle, (long long)rtt,
+                     (long long)ctx->clock_offset_ms);
+        }
+        return;
+    }
+
+    if (pkt->type == MOCAP_PKT_DATA && pkt->payload_len == sizeof(imu_sample_t)) {
+        imu_sample_t sample;
+        memcpy(&sample, pkt->payload, sizeof(sample));
+
+        int64_t synced_ts_ms = (int64_t)sample.timestamp_ms + ctx->clock_offset_ms;
+        sample.timestamp_ms = (uint32_t)synced_ts_ms;
+
+        link_rx_push_sample(&sample);
+    }
 }
 
 static void handle_spp_rx(uint32_t handle, const uint8_t *bda,
                           const uint8_t *data, size_t len)
 {
-    (void)handle;
     (void)bda;
     if (data == NULL || len == 0U) {
         return;
     }
 
-    static uint8_t stream_buf[sizeof(wire_sample_packet_t) * 4U];
-    static size_t stream_len = 0U;
-
-    if (len > sizeof(stream_buf) - stream_len) {
-        stream_len = 0U;
+    central_link_ctx_t *ctx = get_or_alloc_ctx(handle, true);
+    if (ctx == NULL) {
+        return;
     }
-    memcpy(&stream_buf[stream_len], data, len);
-    stream_len += len;
+
+    if (len > sizeof(ctx->stream_buf) - ctx->stream_len) {
+        ctx->stream_len = 0U;
+    }
+    memcpy(&ctx->stream_buf[ctx->stream_len], data, len);
+    ctx->stream_len += len;
 
     size_t offset = 0U;
-    while (offset + sizeof(wire_sample_packet_t) <= stream_len) {
-        if (stream_buf[offset] != WIRE_SYNC_0 || stream_buf[offset + 1U] != WIRE_SYNC_1) {
+    while (offset + sizeof(mocap_wire_packet_t) <= ctx->stream_len) {
+        if (ctx->stream_buf[offset] != MOCAP_SYNC_0 || ctx->stream_buf[offset + 1U] != MOCAP_SYNC_1) {
             offset++;
             continue;
         }
 
-        wire_sample_packet_t pkt;
-        memcpy(&pkt, &stream_buf[offset], sizeof(pkt));
-        uint8_t expected = compute_packet_xor((const uint8_t *)&pkt,
-                                              sizeof(pkt) - sizeof(pkt.checksum));
+        mocap_wire_packet_t pkt;
+        memcpy(&pkt, &ctx->stream_buf[offset], sizeof(pkt));
+        uint8_t expected = mocap_calc_xor((const uint8_t *)&pkt,
+                                          sizeof(pkt) - sizeof(pkt.checksum));
         if (expected == pkt.checksum) {
-            imu_sample_t sample = pkt.sample;
-            link_rx_push_sample(&sample);
+            handle_packet(ctx, &pkt);
         }
-        offset += sizeof(wire_sample_packet_t);
+        offset += sizeof(mocap_wire_packet_t);
     }
 
     if (offset > 0U) {
-        memmove(stream_buf, &stream_buf[offset], stream_len - offset);
-        stream_len -= offset;
+        memmove(ctx->stream_buf, &ctx->stream_buf[offset], ctx->stream_len - offset);
+        ctx->stream_len -= offset;
+    }
+}
+
+static void time_sync_and_ctrl_task(void *pvParameters)
+{
+    (void)pvParameters;
+    uint32_t tick_div = 0;
+    uint8_t rx_byte = 0;
+
+    while (true) {
+        for (size_t i = 0; i < CENTRAL_SENSOR_COUNT; ++i) {
+            if (!s_ctx[i].in_use) {
+                continue;
+            }
+            if (s_ctx[i].sync_burst_left > 0) {
+                send_sync_req(s_ctx[i].handle);
+                s_ctx[i].sync_burst_left--;
+            } else if ((tick_div % 30U) == 0U) {
+                send_sync_req(s_ctx[i].handle);
+            }
+        }
+
+        while (uart_read_bytes(CENTRAL_UART_PORT, &rx_byte, 1, 0) == 1) {
+            if (rx_byte == 'C' || rx_byte == 'c') {
+                broadcast_calibration_cmd();
+            }
+        }
+
+        tick_div++;
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
@@ -142,6 +263,8 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(init_uart_link());
     ESP_ERROR_CHECK(start_spp_server());
+
+    xTaskCreate(time_sync_and_ctrl_task, "sync_ctrl", 3072, NULL, 5, NULL);
 
     const tx_task_config_t tx_cfg = {
         .uart_port = CENTRAL_UART_PORT,

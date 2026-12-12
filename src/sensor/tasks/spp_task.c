@@ -37,7 +37,7 @@ static void dispatch_queued_sample(void)
         return;
     }
 
-    esp_err_t err = sensor_bt_send_sample_json(&sample);
+    esp_err_t err = sensor_bt_send_sample(&sample);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Failed to send seq=%lu: %s",
                  (unsigned long)sample.seq, esp_err_to_name(err));
