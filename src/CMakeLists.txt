@@ -38,7 +38,8 @@ if(BOARD_ROLE STREQUAL "SENSOR")
         "sensor/sensor_bt.c"
         "sensor/mahony.c"
         "sensor/mpu6050_imu.c"
-        "sensor/tasks/imu_task.c"
+        "sensor/tasks/imu_acquire_task.c"
+        "sensor/tasks/imu_filter_task.c"
         "sensor/tasks/spp_task.c"
     )
     list(APPEND APP_INCS

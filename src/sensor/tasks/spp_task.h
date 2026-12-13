@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_err.h"
 
@@ -19,6 +20,12 @@ typedef struct {
 } spp_task_config_t;
 
 esp_err_t spp_task_start(const spp_task_config_t *cfg);
+
+/**
+ * Set SPP task priority dynamically
+ * @param priority New priority value
+ */
+void spp_task_set_priority(UBaseType_t priority);
 
 #ifdef __cplusplus
 }

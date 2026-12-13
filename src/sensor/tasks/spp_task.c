@@ -1,6 +1,5 @@
 #include "spp_task.h"
 
-#include "freertos/task.h"
 #include "esp_log.h"
 
 #include "imu_types.h"
@@ -9,6 +8,7 @@
 static const char *TAG = "SPP_TASK";
 
 static spp_task_config_t s_cfg;
+static TaskHandle_t s_task_handle = NULL;
 
 static void ensure_central_connection(TickType_t *last_scan_tick)
 {
@@ -19,10 +19,25 @@ static void ensure_central_connection(TickType_t *last_scan_tick)
     }
 
     *last_scan_tick = now;
-    ESP_LOGI(TAG, "SPP disconnected, scanning for central");
+
+    if (!sensor_bt_reconnection_is_enabled()) {
+        return;
+    }
+
+    if (!sensor_bt_should_attempt_reconnect()) {
+        return;
+    }
+
+    if (sensor_bt_was_ever_connected()) {
+        ESP_LOGI(TAG, "SPP disconnected, scanning for central");
+    } else {
+        ESP_LOGI(TAG, "Scanning for central (first connection)");
+    }
+
     esp_err_t err = sensor_bt_request_scan(s_cfg.scan_duration_1280ms);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "SPP scan request failed: %s", esp_err_to_name(err));
+        sensor_bt_on_reconnect_failure();
     }
 }
 
@@ -54,7 +69,19 @@ static void spp_sender_task(void *pvParameters)
             ensure_central_connection(&last_scan_tick);
             continue;
         }
+
+        /* Boost priority when connected and data available */
+        UBaseType_t original_priority = uxTaskPriorityGet(NULL);
+        if (uxQueueMessagesWaiting(s_cfg.tx_queue) > 0) {
+            vTaskPrioritySet(NULL, s_cfg.priority + 1);  /* Boost by 1 */
+        } else {
+            vTaskPrioritySet(NULL, s_cfg.priority);       /* Normal priority */
+        }
+
         dispatch_queued_sample();
+
+        /* Restore original priority after processing */
+        vTaskPrioritySet(NULL, original_priority);
     }
 }
 
@@ -77,6 +104,13 @@ esp_err_t spp_task_start(const spp_task_config_t *cfg)
 
     BaseType_t ok = xTaskCreate(spp_sender_task, "spp_send",
                                 s_cfg.stack_size ? s_cfg.stack_size : 4096,
-                                NULL, s_cfg.priority ? s_cfg.priority : 5, NULL);
+                                NULL, s_cfg.priority ? s_cfg.priority : 5, &s_task_handle);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+void spp_task_set_priority(UBaseType_t priority)
+{
+    if (s_task_handle != NULL) {
+        vTaskPrioritySet(s_task_handle, priority);
+    }
 }
