@@ -23,7 +23,7 @@
 #define CENTRAL_SPP_SERVICE_NAME "SPP_IMU_LINK"
 #define CENTRAL_SYNC_TOL_MS      15LL   // 15 ms tolerancji (dla 50 Hz okres wynosi 20 ms)
 #define CENTRAL_POLL_PERIOD_MS   20U
-#define CENTRAL_REQUIRE_ALL      true   // Zmień tymczasowo na false przy teście z 1 czujnikiem
+#define CENTRAL_REQUIRE_ALL      false  // Partial frames OK - allow missing sensors
 #define CENTRAL_TX_PRIORITY      6U
 #define CENTRAL_TX_STACK_SIZE    4096U
 
@@ -33,9 +33,17 @@
 
 static const char *TAG = "CENTRAL_MAIN";
 
+typedef enum {
+    CENTRAL_LINK_DISCONNECTED = 0,
+    CENTRAL_LINK_CONNECTED,
+    CENTRAL_LINK_SYNCING,
+} central_link_state_t;
+
 typedef struct {
     bool in_use;
     uint32_t handle;
+    uint8_t bda[ESP_BD_ADDR_LEN];
+    central_link_state_t state;
     uint8_t stream_buf[sizeof(mocap_wire_packet_t) * 4U];
     size_t stream_len;
 
@@ -44,6 +52,7 @@ typedef struct {
     int64_t best_rtt_ms;
     bool synced;
     uint8_t sync_burst_left;
+    uint8_t sync_attempts;   // Count of sync attempts after reconnect
 } central_link_ctx_t;
 
 static central_link_ctx_t s_ctx[CENTRAL_SENSOR_COUNT];
@@ -65,6 +74,7 @@ static central_link_ctx_t *get_or_alloc_ctx(uint32_t handle, bool create)
         free_ctx->handle = handle;
         free_ctx->best_rtt_ms = INT64_MAX;
         free_ctx->sync_burst_left = 5;
+        free_ctx->sync_attempts = 0;
         return free_ctx;
     }
     return NULL;
@@ -99,18 +109,27 @@ static void handle_spp_connection(uint32_t handle, const uint8_t *bda,
                                   bool connected, bool is_server_side)
 {
     (void)is_server_side;
-    ESP_LOGI(TAG, "SPP handle=%lu [%02X:%02X:%02X:%02X:%02X:%02X] %s",
-             (unsigned long)handle,
-             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5],
-             connected ? "connected" : "disconnected");
 
     if (connected) {
-        get_or_alloc_ctx(handle, true);
-    } else {
-        central_link_ctx_t *ctx = get_or_alloc_ctx(handle, false);
+        central_link_ctx_t *ctx = get_or_alloc_ctx(handle, true);
         if (ctx != NULL) {
-            ctx->in_use = false;
+            memcpy(ctx->bda, bda, ESP_BD_ADDR_LEN);
+            ctx->state = CENTRAL_LINK_SYNCING;
+            ctx->sync_burst_left = 5;
+            ctx->sync_attempts = 0;
+            ESP_LOGI(TAG, "SPP handle=%lu [%02X:%02X:%02X:%02X:%02X:%02X] connected (syncing)",
+                     (unsigned long)handle,
+                     bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         }
+        return;
+    }
+
+    central_link_ctx_t *ctx = get_or_alloc_ctx(handle, false);
+    if (ctx != NULL) {
+        ESP_LOGW(TAG, "SPP handle=%lu [%02X:%02X:%02X:%02X:%02X:%02X] disconnected",
+                 (unsigned long)handle,
+                 bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+        ctx->in_use = false;
     }
 }
 
@@ -130,10 +149,14 @@ static void handle_packet(central_link_ctx_t *ctx, const mocap_wire_packet_t *pk
                 }
                 ctx->clock_offset_ms = offset;
                 ctx->synced = true;
+                ctx->state = CENTRAL_LINK_CONNECTED;
             }
             ESP_LOGI(TAG, "Sync handle=%lu: RTT=%lld ms, offset=%lld ms",
                      (unsigned long)ctx->handle, (long long)rtt,
                      (long long)ctx->clock_offset_ms);
+
+            ctx->sync_burst_left = 0;  // Sync successful, stop burst
+            ctx->sync_attempts = 0;
         }
         return;
     }
@@ -199,14 +222,25 @@ static void time_sync_and_ctrl_task(void *pvParameters)
 
     while (true) {
         for (size_t i = 0; i < CENTRAL_SENSOR_COUNT; ++i) {
-            if (!s_ctx[i].in_use) {
+            if (!s_ctx[i].in_use || s_ctx[i].state == CENTRAL_LINK_DISCONNECTED) {
                 continue;
             }
+
             if (s_ctx[i].sync_burst_left > 0) {
                 send_sync_req(s_ctx[i].handle);
                 s_ctx[i].sync_burst_left--;
+                if (s_ctx[i].sync_burst_left == 0 && !s_ctx[i].synced) {
+                    /* Sync failed after burst */
+                    ESP_LOGW(TAG, "Sync failed after %d attempts for handle=%lu",
+                             CENTRAL_SENSOR_COUNT, (unsigned long)s_ctx[i].handle);
+                }
             } else if ((tick_div % 30U) == 0U) {
                 send_sync_req(s_ctx[i].handle);
+                s_ctx[i].sync_attempts++;
+                if (s_ctx[i].sync_attempts > 10) {
+                    ESP_LOGW(TAG, "No sync response from handle=%lu, may be disconnected",
+                             (unsigned long)s_ctx[i].handle);
+                }
             }
         }
 

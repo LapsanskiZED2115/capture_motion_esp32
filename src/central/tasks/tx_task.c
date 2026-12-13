@@ -13,28 +13,83 @@
 
 static tx_task_config_t s_cfg;
 
+static void write_sensor_samples(char *buf, size_t buf_size, const imu_sample_t *sample, uint8_t mask, size_t idx)
+{
+    bool present = (mask & (1U << idx)) != 0;
+
+    if (present) {
+        snprintf(buf, buf_size,
+            "\"s%zu\":[%.4f,%.4f,%.4f,%.4f]",
+            idx + 1,
+            sample->qw, sample->qx, sample->qy, sample->qz);
+    } else {
+        snprintf(buf, buf_size,
+            "\"s%zu\":null",
+            idx + 1);
+    }
+}
+
 static void write_synced_frame_uart(int uart_port, const central_synced_frame_t *frame,
                                     char *buf, size_t buf_size)
 {
     int written = snprintf(
         buf,
         buf_size,
-        "{\"ts_ms\":%lld,\"mask\":%u,"
-        "\"s1\":[%.4f,%.4f,%.4f,%.4f],"
-        "\"s2\":[%.4f,%.4f,%.4f,%.4f],"
-        "\"s3\":[%.4f,%.4f,%.4f,%.4f]}\r\n",
+        "{\"ts_ms\":%lld,\"mask\":%u,",
         (long long)frame->ref_ts_ms,
-        (unsigned)frame->present_mask,
-        frame->samples[0].qw, frame->samples[0].qx, frame->samples[0].qy, frame->samples[0].qz,
-        frame->samples[1].qw, frame->samples[1].qx, frame->samples[1].qy, frame->samples[1].qz,
-        frame->samples[2].qw, frame->samples[2].qx, frame->samples[2].qy, frame->samples[2].qz
+        (unsigned)frame->present_mask
     );
 
     if (written <= 0 || (size_t)written >= buf_size) {
         return;
     }
 
-    uart_write_bytes(uart_port, buf, (size_t)written);
+    size_t pos = (size_t)written;
+    size_t remaining = buf_size - pos;
+
+    /* Write s1 */
+    write_sensor_samples(buf + pos, remaining, &frame->samples[0], frame->present_mask, 0);
+    if (pos >= remaining) return;
+    pos += strlen(buf + pos);
+    remaining = buf_size - pos;
+
+    if (pos < remaining && remaining > 1) {
+        buf[pos++] = ',';
+        buf[pos] = '\0';
+        remaining--;
+    }
+
+    /* Write s2 */
+    write_sensor_samples(buf + pos, remaining, &frame->samples[1], frame->present_mask, 1);
+    if (pos >= remaining) return;
+    pos += strlen(buf + pos);
+    remaining = buf_size - pos;
+
+    if (pos < remaining && remaining > 1) {
+        buf[pos++] = ',';
+        buf[pos] = '\0';
+        remaining--;
+    }
+
+    /* Write s3 */
+    write_sensor_samples(buf + pos, remaining, &frame->samples[2], frame->present_mask, 2);
+    if (pos >= remaining) return;
+    pos += strlen(buf + pos);
+    remaining = buf_size - pos;
+
+    if (pos < remaining && remaining > 1) {
+        buf[pos++] = '}';
+        buf[pos] = '\0';
+        remaining--;
+    }
+
+    if (pos < remaining && remaining > 1) {
+        buf[pos++] = '\r';
+        buf[pos++] = '\n';
+        buf[pos] = '\0';
+    }
+
+    uart_write_bytes(uart_port, buf, pos);
 }
 
 static void dispatch_next_synced_frame(char *line_buf, size_t buf_size)
